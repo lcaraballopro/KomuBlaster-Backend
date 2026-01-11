@@ -23,7 +23,14 @@ class DatabaseService {
           vl.list_id,
           vls.list_name,
           vls.list_description,
-          vls.campaign_id
+          vls.campaign_id,
+          vdl.caller_code,
+          vdl.outbound_cid,
+          vl.called_count as attempts,
+          CASE 
+            WHEN vdl.context LIKE 'DTMF:%' THEN SUBSTRING(vdl.context, 6)
+            ELSE NULL
+          END as dtmf_response
       FROM vicidial_dial_log vdl
       LEFT JOIN vicidial_list vl ON vdl.lead_id = vl.lead_id
       LEFT JOIN vicidial_lists vls ON vl.list_id = vls.list_id
@@ -277,27 +284,29 @@ class DatabaseService {
   async getAllCampaigns() {
     const sql = `
       SELECT
-        campaign_id,
-        campaign_name,
-        campaign_description,
-        active,
-        dial_method,
-        auto_dial_level,
-        dial_timeout,
-        dial_prefix,
-        campaign_cid,
-        park_ext,
-        park_file_name,
-        web_form_address,
-        allow_closers,
-        hopper_level,
-        auto_alt_dial,
-        use_internal_dnc,
-        use_campaign_dnc,
-        lead_order,
-        lead_filter_id
-      FROM vicidial_campaigns
-      ORDER BY campaign_id
+        vc.campaign_id,
+        vc.campaign_name,
+        vc.campaign_description,
+        vc.active,
+        vc.dial_method,
+        vc.auto_dial_level,
+        vc.dial_timeout,
+        vc.dial_prefix,
+        vc.campaign_cid,
+        vc.park_ext,
+        vc.park_file_name,
+        vc.web_form_address,
+        vc.allow_closers,
+        vc.hopper_level,
+        vc.auto_alt_dial,
+        vc.use_internal_dnc,
+        vc.use_campaign_dnc,
+        vc.lead_order,
+        vc.lead_filter_id,
+        ccs.rotation_mode as callerid_rotation_mode
+      FROM vicidial_campaigns vc
+      LEFT JOIN gescall_campaign_callerid_settings ccs ON vc.campaign_id = ccs.campaign_id
+      ORDER BY vc.campaign_id
     `;
 
     return await database.query(sql);
@@ -311,32 +320,34 @@ class DatabaseService {
   async getCampaignById(campaignId) {
     const sql = `
       SELECT
-        campaign_id,
-        campaign_name,
-        campaign_description,
-        active,
-        dial_method,
-        auto_dial_level,
-        dial_timeout,
-        dial_prefix,
-        campaign_cid,
-        park_ext,
-        park_file_name,
-        web_form_address,
-        allow_closers,
-        hopper_level,
-        auto_alt_dial,
-        use_internal_dnc,
-        use_campaign_dnc,
-        lead_order,
-        lead_filter_id,
-        dial_status_a,
-        dial_status_b,
-        dial_status_c,
-        dial_status_d,
-        dial_status_e
-      FROM vicidial_campaigns
-      WHERE campaign_id = ?
+        vc.campaign_id,
+        vc.campaign_name,
+        vc.campaign_description,
+        vc.active,
+        vc.dial_method,
+        vc.auto_dial_level,
+        vc.dial_timeout,
+        vc.dial_prefix,
+        vc.campaign_cid,
+        vc.park_ext,
+        vc.park_file_name,
+        vc.web_form_address,
+        vc.allow_closers,
+        vc.hopper_level,
+        vc.auto_alt_dial,
+        vc.use_internal_dnc,
+        vc.use_campaign_dnc,
+        vc.lead_order,
+        vc.lead_filter_id,
+        vc.dial_status_a,
+        vc.dial_status_b,
+        vc.dial_status_c,
+        vc.dial_status_d,
+        vc.dial_status_e,
+        ccs.rotation_mode as callerid_rotation_mode
+      FROM vicidial_campaigns vc
+      LEFT JOIN gescall_campaign_callerid_settings ccs ON vc.campaign_id = ccs.campaign_id
+      WHERE vc.campaign_id = ?
     `;
 
     const results = await database.query(sql, [campaignId]);
@@ -356,28 +367,32 @@ class DatabaseService {
     const placeholders = campaignIds.map(() => '?').join(',');
     const sql = `
       SELECT
-        campaign_id,
-        campaign_name,
-        campaign_description,
-        active,
-        dial_method,
-        auto_dial_level,
-        dial_timeout,
-        dial_prefix,
-        campaign_cid,
-        park_ext,
-        park_file_name,
-        web_form_address,
-        allow_closers,
-        hopper_level,
-        auto_alt_dial,
-        use_internal_dnc,
-        use_campaign_dnc,
-        lead_order,
-        lead_filter_id
-      FROM vicidial_campaigns
-      WHERE campaign_id IN (${placeholders})
-      ORDER BY campaign_id
+        vc.campaign_id,
+        vc.campaign_name,
+        vc.campaign_description,
+        vc.active,
+        vc.dial_method,
+        vc.auto_dial_level,
+        vc.dial_timeout,
+        vc.dial_prefix,
+        vc.campaign_cid,
+        vc.park_ext,
+        vc.park_file_name,
+        vc.web_form_address,
+        vc.allow_closers,
+        vc.hopper_level,
+        vc.auto_alt_dial,
+        vc.use_internal_dnc,
+        vc.use_campaign_dnc,
+        vc.lead_order,
+        vc.lead_filter_id,
+        ccs.rotation_mode as callerid_rotation_mode,
+        COALESCE((SELECT 1 FROM vicidial_dnc LIMIT 1), 0) as global_dnc_exists,
+        COALESCE((SELECT 1 FROM vicidial_campaign_dnc WHERE campaign_id = vc.campaign_id LIMIT 1), 0) as campaign_dnc_exists
+      FROM vicidial_campaigns vc
+      LEFT JOIN gescall_campaign_callerid_settings ccs ON vc.campaign_id = ccs.campaign_id
+      WHERE vc.campaign_id IN (${placeholders})
+      ORDER BY vc.campaign_id
     `;
 
     return await database.query(sql, campaignIds);
@@ -439,17 +454,19 @@ class DatabaseService {
   }
 
   /**
-   * Get the next available list ID (max + 1)
+   * Get the next available list ID (max + 1), with minimum of 1000000
    * @returns {Promise<number>}
    */
   async getNextListId() {
     const sql = `
-      SELECT COALESCE(MAX(list_id), 0) + 1 as next_id
+      SELECT COALESCE(MAX(list_id), 999999) + 1 as next_id
       FROM vicidial_lists
     `;
 
     const results = await database.query(sql);
-    return results[0]?.next_id || 1;
+    const nextId = results[0]?.next_id || 1000000;
+    // Ensure minimum of 1000000 for Vicidial compatibility
+    return Math.max(nextId, 1000000);
   }
 
   /**
@@ -1541,6 +1558,84 @@ class DatabaseService {
       ORDER BY area_code
     `;
     return await database.query(sql, [poolId]);
+  }
+
+  /**
+   * Get call log from gescall_call_log table (custom CDR)
+   * This provides clean call reporting with correct pool CallerID
+   * @param {string[]} campaigns - Array of campaign IDs
+   * @param {string} startDatetime - Start datetime (YYYY-MM-DD HH:MM:SS)
+   * @param {string} endDatetime - End datetime (YYYY-MM-DD HH:MM:SS)
+   * @param {number} limit - Max rows to return
+   * @returns {Promise<Array>}
+   */
+  async getGescallCallLog(campaigns, startDatetime, endDatetime, limit = 500000) {
+    if (!campaigns || campaigns.length === 0) {
+      return [];
+    }
+
+    const placeholders = campaigns.map(() => '?').join(',');
+    const sql = `
+      SELECT
+          gcl.call_date,
+          gcl.phone_number,
+          gcl.pool_callerid as caller_id,
+          gcl.original_callerid,
+          gcl.call_status,
+          gcl.dtmf_pressed,
+          gcl.lead_id,
+          gcl.campaign_id,
+          gcl.list_id,
+          vls.list_name,
+          vls.list_description,
+          vl.status as lead_status
+      FROM gescall_call_log gcl
+      LEFT JOIN vicidial_list vl ON gcl.lead_id = vl.lead_id
+      LEFT JOIN vicidial_lists vls ON gcl.list_id = vls.list_id
+      WHERE gcl.call_date BETWEEN ? AND ?
+        AND gcl.campaign_id IN (${placeholders})
+      ORDER BY gcl.call_date DESC
+      LIMIT ?
+    `;
+
+    const params = [startDatetime, endDatetime, ...campaigns, limit];
+    return await database.query(sql, params);
+  }
+
+  /**
+   * Get call log summary by list from gescall_call_log
+   * @param {string[]} campaigns - Array of campaign IDs
+   * @param {string} startDatetime - Start datetime
+   * @param {string} endDatetime - End datetime
+   * @returns {Promise<Array>}
+   */
+  async getGescallCallLogSummary(campaigns, startDatetime, endDatetime) {
+    if (!campaigns || campaigns.length === 0) {
+      return [];
+    }
+
+    const placeholders = campaigns.map(() => '?').join(',');
+    const sql = `
+      SELECT
+          gcl.campaign_id,
+          gcl.list_id,
+          vls.list_name,
+          COUNT(*) as total_calls,
+          SUM(CASE WHEN gcl.call_status = 'ANSWER' THEN 1 ELSE 0 END) as answered,
+          SUM(CASE WHEN gcl.call_status = 'HANGUP' THEN 1 ELSE 0 END) as completed,
+          SUM(CASE WHEN gcl.call_status = 'CANCEL' THEN 1 ELSE 0 END) as cancelled,
+          SUM(CASE WHEN gcl.dtmf_pressed = '2' THEN 1 ELSE 0 END) as transfers,
+          SUM(CASE WHEN gcl.dtmf_pressed = 'NONE' OR gcl.dtmf_pressed IS NULL THEN 1 ELSE 0 END) as no_response
+      FROM gescall_call_log gcl
+      LEFT JOIN vicidial_lists vls ON gcl.list_id = vls.list_id
+      WHERE gcl.call_date BETWEEN ? AND ?
+        AND gcl.campaign_id IN (${placeholders})
+      GROUP BY gcl.campaign_id, gcl.list_id, vls.list_name
+      ORDER BY gcl.campaign_id, gcl.list_id
+    `;
+
+    const params = [startDatetime, endDatetime, ...campaigns];
+    return await database.query(sql, params);
   }
 }
 

@@ -32,7 +32,8 @@ router.get('/upcoming', async (req, res) => {
             params.push(start, start);
         }
         if (end) {
-            query += ` AND scheduled_at <= ?`;
+            // Use DATE function + 1 day to include the entire end day
+            query += ` AND DATE(scheduled_at) <= DATE(?)`;
             params.push(end);
         }
 
@@ -64,6 +65,15 @@ router.post('/', async (req, res) => {
         if (!schedule_type || !target_id || !action || !scheduled_at) {
             return res.status(400).json({
                 error: 'Missing required fields: schedule_type, target_id, action, scheduled_at'
+            });
+        }
+
+        // Validate that scheduled_at is not in the past
+        const scheduledDate = new Date(scheduled_at);
+        const now = new Date();
+        if (scheduledDate <= now) {
+            return res.status(400).json({
+                error: 'La fecha y hora programada debe ser mayor a la fecha y hora actual'
             });
         }
 

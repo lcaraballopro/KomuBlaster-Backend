@@ -20,6 +20,7 @@ const whitelistRoutes = require('./routes/whitelist');
 const calleridPoolsRoutes = require('./routes/calleridPools');
 const schedulesRoutes = require('./routes/schedules');
 const schedulerService = require('./services/schedulerService');
+const uploadTaskService = require('./services/uploadTaskService');
 
 const app = express();
 const server = http.createServer(app);
@@ -46,13 +47,16 @@ const corsOrigin = (origin, callback) => {
   }
 };
 
-// Configure Socket.IO with CORS
+// Configure Socket.IO with CORS and increased buffer for large uploads
 const io = new Server(server, {
   cors: {
     origin: corsOrigin,
     methods: ['GET', 'POST'],
     credentials: true,
   },
+  maxHttpBufferSize: 500e6, // 500MB - for very large lead uploads
+  pingTimeout: 120000, // 2 minutes timeout for large uploads
+  pingInterval: 25000,
 });
 
 // Middleware
@@ -103,14 +107,55 @@ io.on('connection', (socket) => {
   console.log(`[Socket.IO] Client connected: ${socket.id}`);
 
   // Subscribe to task updates (for reconnection)
-  socket.on('task:subscribe', (taskId) => {
+  socket.on('task:subscribe', async (taskId) => {
+    // Check memory first (active upload in current process)
     if (activeUploads.has(taskId)) {
-      console.log(`[Socket.IO] Client ${socket.id} subscribed to task: ${taskId}`);
+      console.log(`[Socket.IO] Client ${socket.id} subscribed to active task: ${taskId}`);
       socket.join(`task:${taskId}`);
-    } else {
-      console.log(`[Socket.IO] Client subscribe rejected (not found): ${taskId}`);
-      socket.emit('task:not_found', { processId: taskId });
+      return;
     }
+
+    // Check database for persisted task
+    try {
+      const task = await uploadTaskService.getTask(taskId);
+      if (task) {
+        console.log(`[Socket.IO] Client ${socket.id} subscribed to DB task: ${taskId} (status: ${task.status})`);
+        socket.join(`task:${taskId}`);
+
+        // Send current status to client
+        if (task.status === 'completed') {
+          socket.emit('upload:leads:complete', {
+            processId: taskId,
+            successful: task.successful_records,
+            errors: task.error_records,
+            message: 'Carga completada'
+          });
+        } else if (task.status === 'failed' || task.status === 'cancelled') {
+          socket.emit('upload:leads:cancelled', {
+            processId: taskId,
+            processed: task.processed_records,
+            message: task.status === 'failed' ? 'La tarea falló' : 'Tarea cancelada'
+          });
+        } else {
+          // Task is pending/running/paused - send progress
+          socket.emit('upload:leads:progress', {
+            processId: taskId,
+            percentage: task.total_records > 0 ? Math.round((task.processed_records / task.total_records) * 100) : 0,
+            processed: task.processed_records,
+            total: task.total_records,
+            successful: task.successful_records,
+            errors: task.error_records,
+            recoverable: true
+          });
+        }
+        return;
+      }
+    } catch (err) {
+      console.error(`[Socket.IO] Error checking DB for task ${taskId}:`, err.message);
+    }
+
+    console.log(`[Socket.IO] Client subscribe rejected (not found): ${taskId}`);
+    socket.emit('task:not_found', { processId: taskId });
   });
 
   // Handle lead upload with progress tracking
@@ -126,8 +171,18 @@ io.on('connection', (socket) => {
     let errors = 0;
     const results = [];
 
-    // Mark upload as active
+    // Mark upload as active in memory
     activeUploads.add(processId);
+
+    // Persist task to database for recovery
+    try {
+      await uploadTaskService.createTask(processId, list_id, campaign_id, leads);
+      await uploadTaskService.updateTaskStatus(processId, 'running');
+      console.log(`[Socket.IO] Task ${processId} persisted to database`);
+    } catch (dbErr) {
+      console.error(`[Socket.IO] Failed to persist task ${processId}:`, dbErr.message);
+      // Continue anyway - we still have in-memory tracking
+    }
 
     const BATCH_SIZE = 50; // Process 50 leads concurrently
 
@@ -219,6 +274,15 @@ io.on('connection', (socket) => {
         successful,
         errors
       });
+
+      // Persist progress every 10 batches (500 records) to database
+      if ((i / BATCH_SIZE) % 10 === 0 || processed === leads.length) {
+        try {
+          await uploadTaskService.updateProgress(processId, processed, successful, errors);
+        } catch (dbErr) {
+          console.error(`[Socket.IO] Failed to persist progress:`, dbErr.message);
+        }
+      }
     }
 
     if (activeUploads.has(processId)) {
@@ -229,19 +293,34 @@ io.on('connection', (socket) => {
         message: 'Carga completada exitosamente'
       });
       console.log(`[Socket.IO] Lead upload completed: ${successful} successful, ${errors} errors`);
-      // Cleanup
+
+      // Mark as completed in database
+      try {
+        await uploadTaskService.updateTaskStatus(processId, 'completed', processed, successful, errors);
+      } catch (dbErr) {
+        console.error(`[Socket.IO] Failed to mark task completed:`, dbErr.message);
+      }
+
+      // Cleanup memory
       activeUploads.delete(processId);
       pausedUploads.delete(processId);
     }
   });
 
   // Handle cancellation request
-  socket.on('upload:leads:cancel', (data) => {
+  socket.on('upload:leads:cancel', async (data) => {
     const { processId } = data;
     if (activeUploads.has(processId)) {
       console.log(`[Socket.IO] Cancelling upload: ${processId}`);
       activeUploads.delete(processId);
       pausedUploads.delete(processId);
+
+      // Persist cancellation to database
+      try {
+        await uploadTaskService.updateTaskStatus(processId, 'cancelled');
+      } catch (dbErr) {
+        console.error(`[Socket.IO] Failed to mark task cancelled:`, dbErr.message);
+      }
       // The loop will detect this change and break
     }
   });

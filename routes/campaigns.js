@@ -390,6 +390,78 @@ router.post('/:campaign_id/dial-log', async (req, res) => {
 });
 
 /**
+ * POST /api/campaigns/:campaign_id/call-log
+ * Get campaign call log from gescall_call_log (custom CDR with correct pool CallerID)
+ * Body: { startDatetime: '2025-10-25 00:00:00', endDatetime: '2025-10-25 23:59:59', limit: 500000 }
+ */
+router.post('/:campaign_id/call-log', async (req, res) => {
+  try {
+    const { campaign_id } = req.params;
+    const { startDatetime, endDatetime, limit } = req.body;
+
+    if (!startDatetime || !endDatetime) {
+      return res.status(400).json({
+        success: false,
+        error: 'startDatetime and endDatetime are required (format: YYYY-MM-DD HH:MM:SS)',
+      });
+    }
+
+    const data = await databaseService.getGescallCallLog(
+      [campaign_id],
+      startDatetime,
+      endDatetime,
+      limit || 500000
+    );
+
+    res.json({
+      success: true,
+      data,
+    });
+  } catch (error) {
+    console.error('[Campaign Call Log] Error:', error);
+    res.status(500).json({
+      success: false,
+      error: error.message,
+    });
+  }
+});
+
+/**
+ * POST /api/campaigns/:campaign_id/call-log/summary
+ * Get campaign call log summary from gescall_call_log
+ */
+router.post('/:campaign_id/call-log/summary', async (req, res) => {
+  try {
+    const { campaign_id } = req.params;
+    const { startDatetime, endDatetime } = req.body;
+
+    if (!startDatetime || !endDatetime) {
+      return res.status(400).json({
+        success: false,
+        error: 'startDatetime and endDatetime are required',
+      });
+    }
+
+    const data = await databaseService.getGescallCallLogSummary(
+      [campaign_id],
+      startDatetime,
+      endDatetime
+    );
+
+    res.json({
+      success: true,
+      data,
+    });
+  } catch (error) {
+    console.error('[Campaign Call Log Summary] Error:', error);
+    res.status(500).json({
+      success: false,
+      error: error.message,
+    });
+  }
+});
+
+/**
  * POST /api/campaigns/summary
  * Get campaigns summary with metrics
  * Body: { campaigns: ['CAMP01', 'CAMP02'] } (optional - if not provided, returns all campaigns)
